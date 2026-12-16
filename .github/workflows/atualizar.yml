@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Gera os dados do app: cartas válidas, meta, confrontos e listas de torneio.
+
+Uso: python atualizar.py <pasta do pokemon-tcg-data> <pasta de saída> [textos em português, do extrair_pt.js]
+Fontes: github.com/PokemonTCG/pokemon-tcg-data, github.com/tcgdex/cards-database (português) e a API pública do Limitless.
+Se algo essencial falhar, o programa para com erro e nada é publicado (fica valendo a versão anterior).
+"""
+import datetime as dt, glob, hashlib, json, os, re, shutil, sys, time, urllib.error, urllib.parse, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import pt
+API = 'https://play.limitlesstcg.com/api'
+ENERGIAS = ['Grass', 'Fire', 'Water', 'Lightning', 'Psychic', 'Fighting', 'Darkness', 'Metal']
+CODIGOS = {'sv1': 'SVI', 'me6': 'DLR', 'me55': '30C', 'me55c': '30CC', 'svp': 'SVP'}
+
+
+def ler(caminho):
+    with open(caminho, encoding='utf-8') as f:
+        return json.load(f)
+
+
+def compacto(o):
+    return json.dumps(o, ensure_ascii=False, separators=(',', ':'))
+
+
+def norm(n):
+    return n.replace('’', "'").strip()
+
+
+# ---------------------------------------------------------------- API
+def api(caminho, **query):
+    url = API + caminho + ('?' + urllib.parse.urlencode(query) if query else '')
+    chave = os.environ.get('LIMITLESS_API_KEY')
+    cab = {'User-Agent': 'laboratorio-decks-tcg (atualizacao semanal)'}
+    if chave:
+        cab['X-Access-Key'] = chave
+    for tentativa in range(5):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=cab), timeout=30) as r:
+                time.sleep(1.0)  # sem pressa, para respeitar o limite de uso
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                raise
+            espera = e.headers.get('Retry-After')
+            time.sleep(min(int(espera) if espera and espera.isdigit() else 5 * 2 ** tentativa, 90))
+        except (urllib.error.URLError, TimeoutError):
+            time.sleep(5 * 2 ** tentativa)
+    raise RuntimeError('A API não respondeu: ' + caminho)
+
+
+# ---------------------------------------------------------------- cartas
+class Cartas:
+    def __init__(self, raiz, marcas=None, base=('H', 'I', 'J')):
+        sets = {s['id']: s for s in ler(os.path.join(raiz, 'sets', 'en.json'))}
+        self.codigo = {k: v.get('ptcgoCode') for k, v in sets.items()}
+        self.codigo.update(CODIGOS)
+        lancamento = {k: v['releaseDate'] for k, v in sets.items()}
+        todas = []
+        for f in glob.glob(os.path.join(raiz, 'cards', 'en', '*.json')):
+            sid = os.path.basename(f)[:-5]
+            for c in ler(f):
+                c['_s'] = sid
+                todas.append(c)
+        todas.sort(key=lambda c: (lancamento.get(c['_s'], ''), c['_s'], int(re.sub(r'\D', '', c['number']) or 0), c['number']))
+        if marcas:
+            self.marcas = sorted(marcas)
+        else:
+            # as marcas de partida e qualquer marca mais nova que aparecer na base
+            self.marcas = sorted(set(base) | {c['regulationMark'] for c in todas if c.get('regulationMark', '') > max(base)})
+        self.montar(todas)
+
+    def limpar(self, c):
+        k = {'Pokémon': 'P', 'Trainer': 'T', 'Energy': 'E'}[c['supertype']]
+        o = {'n': norm(c['name']), 's': self.codigo.get(c['_s']) or c['_s'], 'u': c['number'], 'k': k,
+             'sb': c.get('subtypes', []), 'm': c.get('regulationMark') or ''}
+        if (c.get('images') or {}).get('small'):
+            o['img'] = c['images']['small']
+        if k == 'P':
+            o['hp'] = int(c.get('hp') or 0)
+            o['t'] = c.get('types', [])
+            if c.get('evolvesFrom'):
+                o['ef'] = norm(c['evolvesFrom'])
+            if c.get('abilities'):
+                o['ab'] = [[a['name'], a.get('text', '')] for a in c['abilities']]
+            if c.get('attacks'):
+                o['at'] = [[a['name'], a.get('cost', []), a.get('damage', ''), a.get('text', '')] for a in c['attacks']]
+            o['w'] = [w['type'] for w in c.get('weaknesses', [])]
+            o['rs'] = [w['type'] for w in c.get('resistances', [])]
+            o['r'] = len(c.get('retreatCost', []))
+        else:
+            gerais = ('You may play any number', 'You may play only 1', 'You may play 1 Supporter',
+                      'Attach a Pokémon Tool', 'You may attach any number of Pokémon Tools', 'ACE SPEC:')
+            o['tx'] = ' '.join(r for r in c.get('rules', []) if not r.startswith(gerais))
+        return o
+
+    @staticmethod
+    def chave(o):
+        if o['k'] != 'P':
+            return o['n']
+        return json.dumps([o.get(x) for x in ('n', 'k', 'hp', 'ab', 'at', 'ef')], sort_keys=True)
+
+    def montar(self, todas):
+        basica = lambda c: c['supertype'] == 'Energy' and 'Basic' in c.get('subtypes', [])
+        cartas, vistas = [], {}
+        for c in todas:
+            if c.get('regulationMark') not in self.marcas or basica(c):
+                continue
+            o = self.limpar(c)
+            ref = o['s'] + ' ' + o['u']
+            k = self.chave(o)
+            if k in vistas:
+                vistas[k]['al'].append(ref)
+                continue
+            o['al'] = [ref]
+            vistas[k] = o
+            cartas.append(o)
+        fotos = {c['name'].replace('Basic ', ''): c['images']['small'] for c in todas
+                 if basica(c) and c['_s'].startswith(('sve', 'me')) and (c.get('images') or {}).get('small')}
+        for i, t in enumerate(ENERGIAS):
+            cartas.append({'img': fotos.get(t + ' Energy', ''), 'n': t + ' Energy', 's': 'MEE', 'u': str(9 + i), 'k': 'E', 'sb': ['Basic'], 'm': '',
+                           'tx': '', 'al': ['MEE ' + str(9 + i)]})
+        self.cartas = cartas
+        self.por_ref = {a: c for c in cartas for a in c['al']}
+        self.por_nome = {}
+        for c in cartas:
+            self.por_nome.setdefault(c['n'], c)
+        # impressões antigas: viram apelido da carta válida ou entram como "fora da rotação"
+        self.antigas = {}
+        for c in todas:
+            sc = self.codigo.get(c['_s'])
+            if not sc or not c['_s'].startswith(('swsh', 'sv', 'me')):
+                continue
+            ref = sc + ' ' + c['number']
+            if ref in self.por_ref:
+                continue
+            n = norm(c['name'])
+            if basica(c):
+                alvo = self.por_nome.get(n.replace('Basic ', ''))
+            elif c['supertype'] == 'Pokémon':
+                alvo = vistas.get(self.chave(self.limpar(c)))
+            else:
+                alvo = self.por_nome.get(n)
+            if alvo:
+                alvo['al'].append(ref)
+                self.por_ref[ref] = alvo
+            elif n not in self.por_nome or c['supertype'] == 'Pokémon':
+                self.antigas[ref] = n
+
+    def achar(self, item):
+        """Carta válida para uma linha de lista do Limitless, ou None."""
+        nome = norm(str(item.get('name', '')))
+        base = re.sub(r'^Basic ', '', nome)
+        if base.endswith(' Energy') and base[:-7] in ENERGIAS:
+            return self.por_nome.get(base)
+        ref = '%s %s' % (str(item.get('set', '')).replace('PR-SV', 'SVP'), str(item.get('number', '')).lstrip('0'))
+        c = self.por_ref.get(ref)
+        if c and c['n'] == nome:
+            return c
+        if ref in self.antigas:
+            c = self.por_nome.get(nome)
+            return c if c and c['k'] != 'P' else None
+        return self.por_nome.get(nome)
+
+
+# ---------------------------------------------------------------- torneios
+def converter_lista(decklist, cartas):
+    """[(quantidade, carta)] se a lista inteira vale no formato atual; senão None."""
+    if not isinstance(decklist, dict):
+        return None
+    soma = {}
+    for grupo in ('pokemon', 'trainer', 'energy'):
+        for item in decklist.get(grupo) or []:
+            c = cartas.achar(item)
+            if not c:
+                return None
+            ref = c['al'][0]
+            soma[ref] = (soma.get(ref, (0, c))[0] + int(item.get('count', 0)), c)
+    return list(soma.values()) if sum(q for q, _ in soma.values()) == 60 else None
+
+
+def baixar(cfg, hoje, buscar):
+    desde = hoje - dt.timedelta(days=cfg['dias'])
+    escolhidos, vistos = [], set()
+    for pagina in range(1, 11):
+        lote = buscar('/tournaments', game='PTCG', format='STANDARD', limit=200, page=pagina)
+        if not isinstance(lote, list):
+            raise RuntimeError('Resposta inesperada na lista de torneios.')
+        novos = [t for t in lote if t.get('id') not in vistos]
+        if not novos:
+            break
+        for t in novos:
+            vistos.add(t['id'])
+            if str(t.get('date', ''))[:10] >= desde.isoformat() and (t.get('players') or 0) >= cfg['minimo_jogadores']:
+                escolhidos.append(t)
+        if min(str(t.get('date', ''))[:10] for t in novos) < desde.isoformat():
+            break
+    escolhidos.sort(key=lambda t: (t.get('players', 0), t.get('date', '')), reverse=True)
+    saida = []
+    for t in escolhidos[:cfg['maximo_torneios']]:
+        try:
+            lugares = buscar('/tournaments/%s/standings' % t['id'])
+            partidas = buscar('/tournaments/%s/pairings' % t['id'])
+        except (RuntimeError, urllib.error.HTTPError) as e:
+            print('aviso: pulei o torneio', t['id'], e)
+            continue
+        if isinstance(lugares, list) and isinstance(partidas, list):
+            saida.append((t, lugares, partidas))
+    if escolhidos and not saida:
+        raise RuntimeError('Não consegui baixar nenhum torneio.')
+    return saida
+
+
+def detectar_rotacao(torneios, cartas, hoje):
+    """Marcas que os torneios recentes deixaram de jogar (as mais antigas primeiro).
+
+    Uma marca sai quando, em pelo menos 200 listas dos últimos 10 dias, menos de 2% usam algum
+    Pokémon que só existe com ela. Só olha Pokémon porque Treinadores costumam ser reimpressos.
+    """
+    desde = (hoje - dt.timedelta(days=10)).isoformat()
+    listas = []
+    for t, lugares, _ in torneios:
+        if str(t.get('date', ''))[:10] >= desde:
+            for p in lugares:
+                d = p.get('decklist')
+                if isinstance(d, dict) and d.get('pokemon'):
+                    listas.append(d['pokemon'])
+    saem = []
+    if len(listas) < 200:
+        return saem
+    for marca in cartas.marcas[:-1]:
+        usam = 0
+        for pokemon in listas:
+            for item in pokemon:
+                c = cartas.achar(item)
+                if c and c['k'] == 'P' and c['m'] == marca:
+                    usam += 1
+                    break
+        if usam >= .02 * len(listas):
+            break
+        saem.append(marca)
+    return saem
+
+
+def analisar(torneios, cartas):
+    nomes, listas, rec, matriz = {}, {}, {}, {}
+    jogos = usados = 0
+    for t, lugares, partidas in torneios:
+        quem = {}
+        for p in lugares:
+            deck = p.get('deck') or {}
+            ident = deck.get('id')
+            lista = converter_lista(p.get('decklist'), cartas)
+            if not ident or ident == 'other' or not lista:
+                continue
+            ident = re.sub(r'[^a-z0-9-]', '', str(ident).lower())
+            nomes[ident] = str(deck.get('name') or ident)
+            quem[p.get('player')] = ident
+            listas.setdefault(ident, []).append((t, p, lista))
+        usados += bool(quem)
+        for m in partidas:
+            a, b = quem.get(m.get('player1')), quem.get(m.get('player2'))
+            if not a or not b or a == b:
+                continue
+            v = str(m.get('winner'))
+            if v == str(m.get('player1')):
+                res = (0, 1)
+            elif v == str(m.get('player2')):
+                res = (1, 0)
+            elif v == '0':
+                res = (2, 2)
+            else:
+                continue
+            jogos += 1
+            for x, y, r in ((a, b, res[0]), (b, a, res[1])):
+                matriz.setdefault(x, {}).setdefault(y, [0, 0, 0])[r] += 1
+                rec.setdefault(x, [0, 0, 0])[r] += 1
+    return nomes, listas, rec, matriz, jogos, usados
+
+
+def montar_meta(nomes, listas, rec):
+    total = sum(len(v) for v in listas.values())
+    meta = [{'id': i, 'name': nomes[i], 'share': round(100 * len(v) / total, 2), 'rec': rec[i], 'laicN': 0, 'laicShare': 0, 'laicWin': 0}
+            for i, v in listas.items() if rec.get(i) and sum(rec[i])]
+    meta.sort(key=lambda m: -m['share'])
+    return meta[:80]
+
+
+def melhores_listas(meta, listas):
+    saida = []
+    for m in meta[:24]:
+        def nota(x):
+            t, p, _ = x
+            r = p.get('record') or {}
+            return ((p.get('placing') or 10 ** 6) / max(t.get('players') or 1, 1), -(r.get('wins') or 0), str(t.get('date', '')))
+        t, p, lista = min(listas[m['id']], key=nota)
+        ordem = {'P': 0, 'T': 1, 'E': 2}
+        lista = sorted(lista, key=lambda x: ordem[x[1]['k']])
+        r = p.get('record') or {}
+        data = '/'.join(reversed(str(t.get('date', ''))[:10].split('-')))
+        saida.append({'arch': m['id'], 'name': m['name'],
+                      'src': '%s, %s, %s, %s-%s' % (p.get('name') or p.get('player'), t.get('name', 'torneio'), data, r.get('wins', 0), r.get('losses', 0)),
+                      'url': 'https://play.limitlesstcg.com/tournament/%s/player/%s/decklist' % (t['id'], urllib.parse.quote(str(p.get('player', '')))),
+                      'text': '\n'.join('%d %s %s %s' % (q, c['n'], c['s'], c['u']) for q, c in lista)})
+    return saida
+
+
+def regras_de_arquetipo(meta, listas):
+    """Como reconhecer cada arquétipo: os Pokémon presentes em quase todas as listas dele."""
+    presenca = {}
+    for i, v in listas.items():
+        cont = {}
+        for _, _, lista in v:
+            for nome in {c['n'] for _, c in lista if c['k'] == 'P'}:
+                cont[nome] = cont.get(nome, 0) + 1
+        presenca[i] = {n: q / len(v) for n, q in cont.items()}
+    geral = {}
+    for p in presenca.values():
+        for n, f in p.items():
+            geral[n] = geral.get(n, 0) + f
+    regras = []
+    for m in meta:
+        i = m['id']
+        fortes = [n for n, f in presenca[i].items() if f >= .8]
+        if not fortes:
+            continue
+        palavras = set(re.findall(r"[a-z']+", m['name'].lower())) - {'ex', 'mega', 'box'}
+        fortes.sort(key=lambda n: (-len(palavras & set(re.findall(r"[a-z']+", n.lower()))), geral[n], n))
+        no_nome = [n for n in fortes if palavras & set(re.findall(r"[a-z']+", n.lower()))]
+        regras.append([i, (no_nome or fortes)[:2]])
+    return regras
+
+
+def reserva(base, cartas):
+    """Sem torneios suficientes (ex.: logo após uma rotação): mantém só o que continua válido."""
+    def valida(d):
+        for linha in d['text'].split('\n'):
+            q, nome, s, u = re.match(r'(\d+) (.+) (\S+) (\S+)$', linha).groups()
+            if not cartas.achar({'name': nome, 'set': s, 'number': u}):
+                return False
+        return True
+    decks = [d for d in base['decks'] if valida(d)]
+    vivos = {d['arch'] for d in decks}
+    meta = [m for m in base['meta'] if m['id'] in vivos]
+    matriz = {a: {b: r for b, r in l.items() if b in vivos} for a, l in base['matrix'].items() if a in vivos}
+    return decks, meta, matriz
+
+
+# ---------------------------------------------------------------- saída
+def traduzir(cartas, arquivo):
+    """Cartas em português. Sem a base nova, vale a tradução que já vinha no app (base_pt.json)."""
+    entradas = []
+    if arquivo and os.path.exists(arquivo):
+        entradas = ler(arquivo)
+    else:
+        print('aviso: sem a base em português desta semana; uso a tradução anterior.')
+    n = pt.aplicar(cartas, entradas, reserva=ler(os.path.join(HERE, 'base_pt.json')), manual=ler(os.path.join(HERE, 'pt_manual.json')))
+    print('em português: %d de %d cartas' % (n, len(cartas)))
+
+
+def gerar(raiz_cartas, saida, buscar=api, agora=None, arquivo_pt=None):
+    cfg = ler(os.path.join(HERE, 'config.json'))
+    base = ler(os.path.join(HERE, 'base.json'))
+    agora = agora or dt.datetime.now(dt.timezone.utc)
+    hoje = agora.date()
+    partida = cfg.get('marcas_de_partida') or ['H', 'I', 'J']
+    cartas = Cartas(raiz_cartas, cfg.get('marcas'), partida)
+    torneios = baixar(cfg, hoje, buscar)
+    if not cfg.get('marcas'):
+        saem = set(detectar_rotacao(torneios, cartas, hoje))
+        rot = cfg.get('rotacao') or {}
+        if rot.get('data') and hoje >= dt.date.fromisoformat(rot['data']):
+            saem |= set(rot.get('sai', []))
+        if saem:
+            print('rotação: saem as marcas', ','.join(sorted(saem)))
+            cartas = Cartas(raiz_cartas, set(cartas.marcas) - saem)
+    if len(cartas.cartas) < 800:
+        raise RuntimeError('Base de cartas pequena demais: %d.' % len(cartas.cartas))
+    if torneios and not any((p.get('deck') or {}).get('id') for _, l, _ in torneios for p in l):
+        raise RuntimeError('A API não trouxe o arquétipo dos decks; o formato pode ter mudado.')
+    traduzir(cartas.cartas, arquivo_pt)
+    nomes, listas, rec, matriz, jogos, usados = analisar(torneios, cartas)
+    meta = montar_meta(nomes, listas, rec)
+    n_listas = sum(len(v) for v in listas.values())
+    data = lambda d: d.strftime('%d/%m/%Y')
+    if n_listas >= 50 and len(meta) >= 5:
+        decks, regras = melhores_listas(meta, listas), regras_de_arquetipo(meta, listas)
+        ids = {m['id'] for m in meta}
+        matriz = {a: {b: r for b, r in l.items() if b in ids} for a, l in matriz.items() if a in ids}
+        periodo = '%s a %s, %d torneios e %d listas' % (data(hoje - dt.timedelta(days=cfg['dias'])), data(hoje), usados, n_listas)
+    else:
+        print('aviso: poucas listas válidas (%d). Uso os dados de reserva que continuam válidos.' % n_listas)
+        decks, meta, matriz = reserva(base, cartas)
+        regras = []
+        periodo = 'poucos torneios desde a mudança; números de novembro de 2026'
+        if not meta:
+            periodo = 'ainda sem torneios suficientes no formato novo'
+    # os textos escritos à mão citam o formato em que foram feitos
+    explica = base['explain'] if cartas.marcas == base['info']['marcas'] else {}
+    info = {'gerado': agora.strftime('%Y-%m-%dT%H:%M:%SZ'), 'marcas': cartas.marcas, 'periodo': periodo, 'auto': True}
+    dados = {'decks': decks, 'matrix': matriz, 'meta': meta, 'explain': explica, 'arches': regras, 'info': info}
+    pacote = {'versao': 1, 'info': info, 'data': dados, 'cards': cartas.cartas, 'old': cartas.antigas}
+
+    os.makedirs(saida, exist_ok=True)
+    for f in glob.glob(os.path.join(HERE, 'fixos', '*')):
+        shutil.copy(f, saida)
+    with open(os.path.join(HERE, 'modelo.html'), encoding='utf-8') as f:
+        html = f.read()
+    assert html.count('/*DADOS*/') == 1
+    seguro = lambda o: compacto(o).replace('<', '\\u003c')
+    html = html.replace('/*DADOS*/', '{data:%s,cards:%s,old:%s}' % (seguro(dados), seguro(cartas.cartas), seguro(cartas.antigas)))
+    with open(os.path.join(saida, 'index.html'), 'w', encoding='utf-8') as f:
+        f.write(html)
+    with open(os.path.join(saida, 'dados.json'), 'w', encoding='utf-8') as f:
+        f.write(compacto(pacote))
+    with open(os.path.join(HERE, 'sw.js'), encoding='utf-8') as f:
+        sw = f.read().replace('__VERSAO__', hashlib.sha1(html.encode()).hexdigest()[:10])
+    with open(os.path.join(saida, 'sw.js'), 'w', encoding='utf-8') as f:
+        f.write(sw)
+    print('pronto: marcas %s, %d cartas, %d arquétipos, %d listas de exemplo, %d torneios, %d partidas'
+          % (','.join(cartas.marcas), len(cartas.cartas), len(meta), len(decks), usados, jogos))
+    return pacote
+
+
+if __name__ == '__main__':
+    if len(sys.argv) not in (3, 4):
+        sys.exit(__doc__)
+    gerar(sys.argv[1], sys.argv[2], arquivo_pt=sys.argv[3] if len(sys.argv) == 4 else None)
